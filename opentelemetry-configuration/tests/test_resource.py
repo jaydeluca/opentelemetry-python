@@ -27,10 +27,13 @@ from opentelemetry.sdk.resources import (
     PROCESS_RUNTIME_NAME,
     SERVICE_INSTANCE_ID,
     SERVICE_NAME,
+    SERVICE_VERSION,
     TELEMETRY_SDK_LANGUAGE,
     TELEMETRY_SDK_NAME,
     TELEMETRY_SDK_VERSION,
     Resource,
+    ResourceDetector,
+    ServiceNameFallbackDetector,
 )
 
 
@@ -670,3 +673,90 @@ class TestPluginResourceDetector(unittest.TestCase):
 
         self.assertIn("no_such_detector", logs.output[0])
         self.assertEqual(resource.attributes[TELEMETRY_SDK_LANGUAGE], "python")
+
+
+def _static_detector(base: type, resource: Resource) -> tuple[MagicMock, MagicMock]:
+    detect = MagicMock(return_value=resource)
+    return MagicMock(return_value=type("StaticDetector", (base,), {"detect": lambda self: detect()})()), detect
+
+
+class TestServiceNameFallbackDetector(unittest.TestCase):
+    @staticmethod
+    def _create(config: ResourceConfig, detectors: dict[str, MagicMock]) -> Resource:
+        def side_effect(*, group, name):  # pylint: disable=unused-argument
+            if name not in detectors:
+                return []
+            return [MagicMock(**{"load.return_value": detectors[name]})]
+
+        with patch(
+            "opentelemetry.configuration._common.entry_points",
+            side_effect=side_effect,
+        ):
+            return create_resource(config)
+
+    @staticmethod
+    def _config(*detectors: ExperimentalResourceDetector, **kwargs) -> ResourceConfig:
+        return ResourceConfig(detection_development=ExperimentalResourceDetection(detectors=list(detectors)), **kwargs)
+
+    def test_fills_name_and_version_when_unset(self):
+        fallback, _ = _static_detector(
+            ServiceNameFallbackDetector,
+            Resource({SERVICE_NAME: "detected", SERVICE_VERSION: "1.0"}),
+        )
+        # pylint: disable=unexpected-keyword-arg
+        config = self._config(ExperimentalResourceDetector(service={}, python_app={}))
+
+        with patch.dict(os.environ, {}, clear=True):
+            resource = self._create(config, {"python_app": fallback})
+
+        self.assertEqual(resource.attributes[SERVICE_NAME], "detected")
+        self.assertEqual(resource.attributes[SERVICE_VERSION], "1.0")
+        self.assertIn(SERVICE_INSTANCE_ID, resource.attributes)
+
+    def test_configured_name_wins_and_fallback_is_not_run(self):
+        test_cases = (
+            ({"OTEL_SERVICE_NAME": "configured"}, []),
+            ({}, [AttributeNameValue(name="service.name", value="configured")]),
+        )
+        for env, attributes in test_cases:
+            with self.subTest(env=env, attributes=attributes):
+                fallback, detect = _static_detector(
+                    ServiceNameFallbackDetector,
+                    Resource({SERVICE_NAME: "detected", SERVICE_VERSION: "1.0"}),
+                )
+                # pylint: disable=unexpected-keyword-arg
+                config = self._config(
+                    ExperimentalResourceDetector(service={}, python_app={}),
+                    attributes=attributes,
+                )
+
+                with patch.dict(os.environ, env, clear=True):
+                    resource = self._create(config, {"python_app": fallback})
+
+                self.assertEqual(resource.attributes[SERVICE_NAME], "configured")
+                self.assertNotIn(SERVICE_VERSION, resource.attributes)
+                detect.assert_not_called()
+
+    def test_detected_name_wins_regardless_of_detector_order(self):
+        for order in (("python_app", "azure_like"), ("azure_like", "python_app")):
+            with self.subTest(order=order):
+                fallback, detect = _static_detector(ServiceNameFallbackDetector, Resource({SERVICE_NAME: "detected"}))
+                platform, _ = _static_detector(ResourceDetector, Resource({SERVICE_NAME: "from-platform"}))
+                # pylint: disable=unexpected-keyword-arg
+                config = self._config(*(ExperimentalResourceDetector(**{name: {}}) for name in order))
+
+                resource = self._create(config, {"python_app": fallback, "azure_like": platform})
+
+                self.assertEqual(resource.attributes[SERVICE_NAME], "from-platform")
+                detect.assert_not_called()
+
+    @patch("sys.executable", "/usr/bin/python3")
+    def test_result_without_name_keeps_default(self):
+        fallback, _ = _static_detector(ServiceNameFallbackDetector, Resource({SERVICE_VERSION: "1.0"}))
+        # pylint: disable=unexpected-keyword-arg
+        config = self._config(ExperimentalResourceDetector(python_app={}))
+
+        resource = self._create(config, {"python_app": fallback})
+
+        self.assertEqual(resource.attributes[SERVICE_NAME], "unknown_service:python3")
+        self.assertNotIn(SERVICE_VERSION, resource.attributes)

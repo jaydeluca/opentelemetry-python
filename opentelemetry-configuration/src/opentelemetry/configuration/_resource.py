@@ -28,6 +28,8 @@ from opentelemetry.sdk.resources import (
     ProcessResourceDetector,
     Resource,
     ServiceInstanceIdResourceDetector,
+    ServiceNameFallbackDetector,
+    _apply_service_name_fallbacks,
     _HostResourceDetector,
 )
 from opentelemetry.util.types import AnyValue
@@ -93,6 +95,8 @@ def create_resource(config: ResourceConfig | None) -> Resource:
     when explicitly listed under detection_development.detectors in the config.
     Starts from SDK telemetry defaults (telemetry.sdk.*), merges any detected
     attributes, then merges explicit config attributes on top (highest priority).
+    Listed ServiceNameFallbackDetector detectors run last, only if service.name
+    is still unset.
 
     Args:
         config: Resource config from the parsed config file, or None.
@@ -101,14 +105,8 @@ def create_resource(config: ResourceConfig | None) -> Resource:
         A Resource with SDK defaults, optional detector attributes, and any
         config-specified attributes merged in priority order.
     """
-    # Spec requires service.name to always be present; detectors and explicit
-    # config attributes can override this default.
-    executable_name = os.path.basename(sys.executable) if sys.executable else None
-    default_service_name = f"unknown_service:{executable_name}" if executable_name else "unknown_service"
-    base = _DEFAULT_RESOURCE.merge(Resource({SERVICE_NAME: default_service_name}))
-
     if config is None:
-        return base
+        return _with_default_service_name(_DEFAULT_RESOURCE)
 
     # attributes_list is lower priority; explicit attributes overwrite conflicts.
     config_attrs: dict[str, object] = {}
@@ -133,19 +131,31 @@ def create_resource(config: ResourceConfig | None) -> Resource:
     # Run detectors only if detection_development is configured. Collect all
     # detected attributes, apply the include/exclude filter, then merge before
     # config attributes so explicit values always win.
-    result = base
+    result = _DEFAULT_RESOURCE
+    fallback_detectors: list[ServiceNameFallbackDetector] = []
     if config.detection_development:
         detected_attrs: dict[str, object] = {}
         if config.detection_development.detectors:
             for detector_config in config.detection_development.detectors:
-                _run_detectors(detector_config, detected_attrs)
+                _run_detectors(detector_config, detected_attrs, fallback_detectors)
 
         filtered = _filter_attributes(detected_attrs, config.detection_development.attributes)
         if filtered:
             result = result.merge(Resource(filtered))  # type: ignore[arg-type]
 
     config_resource = Resource(config_attrs, schema_url)  # type: ignore[arg-type]
-    return result.merge(config_resource)
+    result = _apply_service_name_fallbacks(result.merge(config_resource), fallback_detectors)
+    return _with_default_service_name(result)
+
+
+def _with_default_service_name(resource: Resource) -> Resource:
+    # Spec requires service.name to always be present; detectors and explicit
+    # config attributes take precedence over this default.
+    if SERVICE_NAME in resource.attributes:
+        return resource
+    executable_name = os.path.basename(sys.executable) if sys.executable else None
+    default_service_name = f"unknown_service:{executable_name}" if executable_name else "unknown_service"
+    return resource.merge(Resource({SERVICE_NAME: default_service_name}))
 
 
 def _detect_service(_config: Any) -> dict[str, AnyValue]:
@@ -191,6 +201,7 @@ def _load_detector(name: str) -> type | None:
 def _run_detectors(
     detector_config: ExperimentalResourceDetector,
     detected_attrs: dict[str, object],
+    fallback_detectors: list[ServiceNameFallbackDetector],
 ) -> None:
     """Run detectors present in a single detector config entry.
 
@@ -202,7 +213,8 @@ def _run_detectors(
     Detectors that cannot be loaded are skipped with a warning.
 
     The detected_attrs dict is updated in-place; later detectors overwrite
-    earlier ones for the same key.
+    earlier ones for the same key. ServiceNameFallbackDetector instances are
+    not run here; they are appended to fallback_detectors instead.
     """
     for field in dataclasses.fields(detector_config):
         if not field.init:
@@ -214,11 +226,22 @@ def _run_detectors(
         if field.name in _RESOURCE_DETECTOR_REGISTRY:
             detected_attrs.update(_RESOURCE_DETECTOR_REGISTRY[field.name](value))
         elif (cls := _load_detector(field.name)) is not None:
-            detected_attrs.update(cls(**(value or {})).detect().attributes)
+            _run_or_defer(cls(**(value or {})), detected_attrs, fallback_detectors)
 
     for name, plugin_config in detector_config.additional_properties.items():
         if (cls := _load_detector(name)) is not None:
-            detected_attrs.update(cls(**(plugin_config or {})).detect().attributes)
+            _run_or_defer(cls(**(plugin_config or {})), detected_attrs, fallback_detectors)
+
+
+def _run_or_defer(
+    detector: Any,
+    detected_attrs: dict[str, object],
+    fallback_detectors: list[ServiceNameFallbackDetector],
+) -> None:
+    if isinstance(detector, ServiceNameFallbackDetector):
+        fallback_detectors.append(detector)
+    else:
+        detected_attrs.update(detector.detect().attributes)
 
 
 def _filter_attributes(attrs: dict[str, object], filter_config: IncludeExclude | None) -> dict[str, object]:

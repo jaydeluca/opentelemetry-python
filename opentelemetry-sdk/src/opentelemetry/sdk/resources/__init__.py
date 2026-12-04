@@ -44,7 +44,7 @@ to the exporter, which can send on this information as it sees fit.
     }
 
 Note that the OpenTelemetry project documents certain `"standard attributes"
-<https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/resource/semantic_conventions/README.md>`_
+<https://opentelemetry.io/docs/specs/semconv/resource/>`_
 that have prescribed semantic meanings, for example ``service.name`` in the
 above example.
 """
@@ -198,8 +198,14 @@ class Resource:
         if not attributes:
             attributes = {}
 
-        resource = get_aggregated_resources(_build_resource_detectors(), _DEFAULT_RESOURCE).merge(
-            Resource(attributes, schema_url)
+        detectors = _build_resource_detectors()
+        resource = get_aggregated_resources(
+            [detector for detector in detectors if not isinstance(detector, ServiceNameFallbackDetector)],
+            _DEFAULT_RESOURCE,
+        ).merge(Resource(attributes, schema_url))
+        resource = _apply_service_name_fallbacks(
+            resource,
+            [detector for detector in detectors if isinstance(detector, ServiceNameFallbackDetector)],
         )
 
         if not resource.attributes.get(SERVICE_NAME, None):
@@ -345,6 +351,22 @@ class ResourceDetector(abc.ABC):
             changes otherwise ``False``.
         """
         return False
+
+
+class ServiceNameFallbackDetector(ResourceDetector):
+    """A detector consulted only when nothing else has set ``service.name``.
+
+    Fallback detectors run after all other detectors and explicit attributes
+    have been merged, just before the ``unknown_service`` default is applied,
+    so they can never override a configured or detected name regardless of
+    their position in ``OTEL_EXPERIMENTAL_RESOURCE_DETECTORS``. They are tried
+    in configured order and stop at the first one that detects a name.
+
+    A fallback result is ignored unless it contains ``service.name``. When it
+    does, its attributes are added only where the resource does not already
+    have a value, so a detected ``service.version`` or ``service.namespace``
+    is only ever paired with a detected ``service.name``.
+    """
 
 
 class OTELResourceDetector(ResourceDetector):
@@ -744,9 +766,34 @@ def _build_resource_detectors() -> list["ResourceDetector"]:
 
 def _get_process_dependent_resource() -> Resource:  # pyright: ignore[reportUnusedFunction]
     return get_aggregated_resources(
-        [detector for detector in _build_resource_detectors() if detector.is_process_dependent()],
+        [
+            detector
+            for detector in _build_resource_detectors()
+            if detector.is_process_dependent() and not isinstance(detector, ServiceNameFallbackDetector)
+        ],
         Resource.get_empty(),
     )
+
+
+def _apply_service_name_fallbacks(
+    resource: Resource,
+    detectors: Sequence["ResourceDetector"],
+) -> Resource:
+    """Fill ``service.name`` from fallback detectors if it is still unset.
+
+    See `ServiceNameFallbackDetector` for the merge rules.
+    """
+    for detector in detectors:
+        if resource.attributes.get(SERVICE_NAME):
+            break
+        detected = get_aggregated_resources([detector], _EMPTY_RESOURCE)
+        if not detected.attributes.get(SERVICE_NAME):
+            continue
+        missing = {
+            key: value for key, value in detected.attributes.items() if resource.attributes.get(key) in (None, "")
+        }
+        resource = resource.merge(Resource(missing, detected.schema_url))
+    return resource
 
 
 def get_aggregated_resources(
