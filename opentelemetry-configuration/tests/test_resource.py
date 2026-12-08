@@ -27,6 +27,7 @@ from opentelemetry.sdk.resources import (
     PROCESS_RUNTIME_NAME,
     SERVICE_INSTANCE_ID,
     SERVICE_NAME,
+    SERVICE_NAMESPACE,
     SERVICE_VERSION,
     TELEMETRY_SDK_LANGUAGE,
     TELEMETRY_SDK_NAME,
@@ -712,6 +713,28 @@ class TestServiceNameFallbackDetector(unittest.TestCase):
         self.assertEqual(resource.attributes[SERVICE_NAME], "detected")
         self.assertEqual(resource.attributes[SERVICE_VERSION], "1.0")
         self.assertIn(SERVICE_INSTANCE_ID, resource.attributes)
+
+    @patch("sys.executable", "/usr/bin/python3")
+    def test_fallback_respects_detection_attribute_filter(self):
+        attributes = {SERVICE_NAME: "orders", SERVICE_NAMESPACE: "shop", SERVICE_VERSION: "1.0"}
+        for attribute_filter, expected in (
+            (IncludeExclude(excluded=[SERVICE_VERSION]), {SERVICE_NAME: "orders", SERVICE_NAMESPACE: "shop"}),
+            (IncludeExclude(included=[SERVICE_NAME]), {SERVICE_NAME: "orders"}),
+            (IncludeExclude(excluded=[SERVICE_NAME]), {SERVICE_NAME: "unknown_service:python3"}),
+        ):
+            with self.subTest(attribute_filter=attribute_filter):
+                fallback, _ = _static_detector(ServiceNameFallbackDetector, Resource(attributes))
+                config = ResourceConfig(
+                    detection_development=ExperimentalResourceDetection(
+                        attributes=attribute_filter,
+                        # pylint: disable-next=unexpected-keyword-arg
+                        detectors=[ExperimentalResourceDetector(python_app={})],
+                    )
+                )
+                resource = self._create(config, {"python_app": fallback})
+
+                actual = {key: resource.attributes[key] for key in attributes if key in resource.attributes}
+                self.assertEqual(actual, expected)
 
     def test_configured_name_wins_and_fallback_is_not_run(self):
         test_cases = (

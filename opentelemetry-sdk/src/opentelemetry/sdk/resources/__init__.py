@@ -44,7 +44,7 @@ to the exporter, which can send on this information as it sees fit.
     }
 
 Note that the OpenTelemetry project documents certain `"standard attributes"
-<https://opentelemetry.io/docs/specs/semconv/resource/>`_
+<https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/resource/semantic_conventions/README.md>`_
 that have prescribed semantic meanings, for example ``service.name`` in the
 above example.
 """
@@ -62,7 +62,7 @@ import subprocess
 import sys
 import threading
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from json import dumps
 from os import environ
 from types import ModuleType
@@ -778,11 +778,14 @@ def _get_process_dependent_resource() -> Resource:  # pyright: ignore[reportUnus
 def _apply_service_name_fallbacks(
     resource: Resource,
     detectors: Sequence["ResourceDetector"],
+    include_attribute: Callable[[str], bool] | None = None,
 ) -> Resource:
     """Fill ``service.name`` from fallback detectors if it is still unset.
 
     See `ServiceNameFallbackDetector` for the merge rules.
     """
+    if include_attribute is not None and not include_attribute(SERVICE_NAME):
+        return resource
     for detector in detectors:
         if resource.attributes.get(SERVICE_NAME):
             break
@@ -790,7 +793,9 @@ def _apply_service_name_fallbacks(
         if not detected.attributes.get(SERVICE_NAME):
             continue
         missing = {
-            key: value for key, value in detected.attributes.items() if resource.attributes.get(key) in (None, "")
+            key: value
+            for key, value in detected.attributes.items()
+            if resource.attributes.get(key) in (None, "") and (include_attribute is None or include_attribute(key))
         }
         resource = resource.merge(Resource(missing, detected.schema_url))
     return resource
