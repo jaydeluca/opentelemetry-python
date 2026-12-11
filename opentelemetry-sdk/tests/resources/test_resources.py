@@ -1460,19 +1460,14 @@ else:
         uuid.UUID(resource.attributes[SERVICE_INSTANCE_ID])
 
 
-class StaticFallbackDetector(ServiceNameFallbackDetector):
+class StaticFallbackDetector(ProcessDependentResourceDetector, ServiceNameFallbackDetector):
     def __init__(self, resource: Resource, process_dependent: bool = False) -> None:
-        super().__init__()
-        self.resource = resource
-        self.process_dependent = process_dependent
+        super().__init__(resource, process_dependent)
         self.calls = 0
 
     def detect(self) -> Resource:
         self.calls += 1
-        return self.resource
-
-    def is_process_dependent(self) -> bool:
-        return self.process_dependent
+        return super().detect()
 
 
 class TestServiceNameFallbackDetector(unittest.TestCase):
@@ -1563,7 +1558,7 @@ class TestServiceNameFallbackDetector(unittest.TestCase):
 
         self.assertEqual(resource.attributes[SERVICE_NAME], "detected")
         self.assertEqual(resource.attributes[SERVICE_VERSION], "configured")
-        self.assertEqual(resource.attributes[SERVICE_NAMESPACE], "detected-namespace")
+        self.assertEqual(resource.attributes[SERVICE_NAMESPACE], "")
 
     @patch.dict(
         environ,

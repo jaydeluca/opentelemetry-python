@@ -17,6 +17,7 @@ from opentelemetry.configuration.models import (
     AttributeNameValue,
     AttributeType,
     ExperimentalResourceDetector,
+    IncludeExclude,
 )
 from opentelemetry.configuration.models import Resource as ResourceConfig
 from opentelemetry.sdk.environment_variables import OTEL_SERVICE_NAME
@@ -26,6 +27,7 @@ from opentelemetry.sdk.resources import (
     OsResourceDetector,
     ProcessResourceDetector,
     Resource,
+    ResourceDetector,
     ServiceInstanceIdResourceDetector,
     ServiceNameFallbackDetector,
     _apply_service_name_fallbacks,
@@ -95,7 +97,8 @@ def create_resource(config: ResourceConfig | None) -> Resource:
     Starts from SDK telemetry defaults (telemetry.sdk.*), merges any detected
     attributes, then merges explicit config attributes on top (highest priority).
     Listed ServiceNameFallbackDetector detectors run last, only if service.name
-    is still unset.
+    is still unset. Unlike other detectors, a fallback that raises or times out
+    is logged and skipped, as in Resource.create.
 
     Args:
         config: Resource config from the parsed config file, or None.
@@ -139,11 +142,12 @@ def create_resource(config: ResourceConfig | None) -> Resource:
             for detector_config in config.detection_development.detectors:
                 _run_detectors(detector_config, detected_attrs, fallback_detectors)
 
-        if config.detection_development.attributes is not None:
-            include_attribute = _include_exclude_predicate(config.detection_development.attributes)
-            detected_attrs = {key: value for key, value in detected_attrs.items() if include_attribute(key)}
-        if detected_attrs:
-            result = result.merge(Resource(detected_attrs))  # type: ignore[arg-type]
+        filter_config = config.detection_development.attributes
+        if filter_config is not None:
+            include_attribute = _include_exclude_predicate(filter_config)
+        filtered = _filter_attributes(detected_attrs, filter_config)
+        if filtered:
+            result = result.merge(Resource(filtered))  # type: ignore[arg-type]
 
     config_resource = Resource(config_attrs, schema_url)  # type: ignore[arg-type]
     result = _apply_service_name_fallbacks(result.merge(config_resource), fallback_detectors, include_attribute)
@@ -153,7 +157,7 @@ def create_resource(config: ResourceConfig | None) -> Resource:
 def _with_default_service_name(resource: Resource) -> Resource:
     # Spec requires service.name to always be present; detectors and explicit
     # config attributes take precedence over this default.
-    if SERVICE_NAME in resource.attributes:
+    if resource.attributes.get(SERVICE_NAME):
         return resource
     executable_name = os.path.basename(sys.executable) if sys.executable else None
     default_service_name = f"unknown_service:{executable_name}" if executable_name else "unknown_service"
@@ -235,8 +239,29 @@ def _run_detectors(
             _run_or_defer(cls(**(plugin_config or {})), detected_attrs, fallback_detectors)
 
 
+def _filter_attributes(attrs: dict[str, object], filter_config: IncludeExclude | None) -> dict[str, object]:
+    """Filter detected attribute keys using include/exclude glob patterns.
+
+    Mirrors other SDK IncludeExcludePredicate.createPatternMatching behavior:
+    - No filter config (attributes absent) → include all detected attributes.
+    - included patterns are checked first; excluded patterns are applied after.
+    - An empty included list is treated as "include everything".
+    """
+    if filter_config is None:
+        return attrs
+
+    included = filter_config.included
+    excluded = filter_config.excluded
+
+    if not included and not excluded:
+        return attrs
+
+    matches = _include_exclude_predicate(filter_config)
+    return {key: value for key, value in attrs.items() if matches(key)}
+
+
 def _run_or_defer(
-    detector: Any,
+    detector: ResourceDetector,
     detected_attrs: dict[str, object],
     fallback_detectors: list[ServiceNameFallbackDetector],
 ) -> None:

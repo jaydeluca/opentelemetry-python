@@ -198,15 +198,15 @@ class Resource:
         if not attributes:
             attributes = {}
 
-        detectors = _build_resource_detectors()
-        resource = get_aggregated_resources(
-            [detector for detector in detectors if not isinstance(detector, ServiceNameFallbackDetector)],
-            _DEFAULT_RESOURCE,
-        ).merge(Resource(attributes, schema_url))
-        resource = _apply_service_name_fallbacks(
-            resource,
-            [detector for detector in detectors if isinstance(detector, ServiceNameFallbackDetector)],
-        )
+        detectors: list[ResourceDetector] = []
+        fallback_detectors: list[ResourceDetector] = []
+        for detector in _build_resource_detectors():
+            if isinstance(detector, ServiceNameFallbackDetector):
+                fallback_detectors.append(detector)
+            else:
+                detectors.append(detector)
+        resource = get_aggregated_resources(detectors, _DEFAULT_RESOURCE).merge(Resource(attributes, schema_url))
+        resource = _apply_service_name_fallbacks(resource, fallback_detectors)
 
         if not resource.attributes.get(SERVICE_NAME, None):
             default_service_name = "unknown_service"
@@ -364,8 +364,13 @@ class ServiceNameFallbackDetector(ResourceDetector):
 
     A fallback result is ignored unless it contains ``service.name``. When it
     does, its attributes are added only where the resource does not already
-    have a value, so a detected ``service.version`` or ``service.namespace``
-    is only ever paired with a detected ``service.name``.
+    have them, so a detected ``service.version`` or ``service.namespace`` is
+    only ever paired with a detected ``service.name``. An empty
+    ``service.name`` counts as unset; any other attribute that is present,
+    even with an empty value, is kept.
+
+    Fallback detectors are not refreshed after a fork, even if
+    `is_process_dependent` returns ``True``.
     """
 
 
@@ -795,7 +800,8 @@ def _apply_service_name_fallbacks(
         missing = {
             key: value
             for key, value in detected.attributes.items()
-            if resource.attributes.get(key) in (None, "") and (include_attribute is None or include_attribute(key))
+            if (key == SERVICE_NAME or key not in resource.attributes)
+            and (include_attribute is None or include_attribute(key))
         }
         resource = resource.merge(Resource(missing, detected.schema_url))
     return resource
